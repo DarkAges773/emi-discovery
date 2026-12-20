@@ -51,7 +51,6 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -76,7 +75,11 @@ public class KnownItems {
         return t;
     });
     private static final int STACK_DISPLAY_CACHE_LIMIT = 100000;
-    private static volatile ConcurrentHashMap<EmiStack, Boolean> stackDisplayCache = new ConcurrentHashMap<>();
+    private static volatile Map<EmiStack, Boolean> stackDisplayCache = newStackDisplayCache();
+
+    private static Map<EmiStack, Boolean> newStackDisplayCache() {
+        return Collections.synchronizedMap(new IdentityHashMap<>());
+    }
 
     private static volatile boolean comparisonsReady = false;
     private static boolean wasHidingRemiTabs = false;
@@ -87,7 +90,7 @@ public class KnownItems {
     }
 
     public static void invalidateCache() {
-        stackDisplayCache = new ConcurrentHashMap<>();
+        stackDisplayCache = newStackDisplayCache();
         UPDATE_COUNT.getAndIncrement();
         Minecraft mc = Minecraft.getInstance();
         if (mc == null) return;
@@ -876,7 +879,7 @@ public class KnownItems {
      */
     public static boolean shouldStackDisplay(EmiStack emiStack) {
         if (emiStack == null) return false;
-        ConcurrentHashMap<EmiStack, Boolean> cache = stackDisplayCache;
+        Map<EmiStack, Boolean> cache = stackDisplayCache;
         Boolean cached = cache.get(emiStack);
         if (cached != null) return cached;
         boolean display;
