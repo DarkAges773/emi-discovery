@@ -51,9 +51,12 @@ publishMods {
         optional("modmenu")
     }
 
+    def forgeReobfJar = providers.provider { project(":forge").tasks.named("reobfJar", Jar).get() }
+            .flatMap { it.archiveFile }
+
     curseforge("curseforgeForge"){
         from cfOptions
-        file project(":forge")
+        file = forgeReobfJar
         modLoaders.add("forge")
     }
 
@@ -66,7 +69,7 @@ publishMods {
 
     modrinth("modrinthForge") {
         from mrOptions
-        file project(":forge")
+        file = forgeReobfJar
         modLoaders.add("forge")
     }
 }
