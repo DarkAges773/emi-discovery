@@ -206,6 +206,8 @@ public class KnownItems {
     }
 
     private static void refreshEmi() {
+        // EMI is reloading, and REMI with it. onComparisonsReady refreshes once that is done.
+        if (!comparisonsReady) return;
         if (REMI_LOADED) {
             RemiCompat.onFilterChanged();
         }
