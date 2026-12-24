@@ -128,10 +128,15 @@ public class KnownItems {
                 return;
             }
         }
-        // Counted first, so an answer another thread worked out before the discovery isn't cached after this.
+        // Swapped, not edited: an answer another thread worked out before the discovery then lands in the old cache.
+        Cache<EmiStack, Boolean> kept = newStackDisplayCache();
+        stackDisplayCache.asMap().forEach((stack, display) -> {
+            if (!affected.contains(knownKeyOf(stack)) && !(REMI_LOADED && RemiCompat.getGroupContents(stack) != null)) {
+                kept.put(stack, display);
+            }
+        });
+        stackDisplayCache = kept;
         UPDATE_COUNT.getAndIncrement();
-        stackDisplayCache.asMap().keySet().removeIf(stack ->
-                affected.contains(knownKeyOf(stack)) || (REMI_LOADED && RemiCompat.getGroupContents(stack) != null));
         scheduleRefresh();
     }
 
@@ -993,7 +998,6 @@ public class KnownItems {
         Cache<EmiStack, Boolean> cache = stackDisplayCache;
         Boolean cached = cache.getIfPresent(emiStack);
         if (cached != null) return cached;
-        int updateCount = UPDATE_COUNT.get();
         boolean display;
         try {
             display = shouldStackDisplayUncached(emiStack);
@@ -1001,10 +1005,7 @@ public class KnownItems {
             Constants.LOG.error("Unexpected error checking stack for display", e);
             return false;
         }
-        // An answer worked out across a discovery (on another thread) may be stale, so don't keep it.
-        if (UPDATE_COUNT.get() == updateCount) {
-            cache.put(emiStack, display);
-        }
+        cache.put(emiStack, display);
         return display;
     }
 
