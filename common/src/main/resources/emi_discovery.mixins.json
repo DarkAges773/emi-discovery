@@ -33,6 +33,7 @@
         "emi.SlotWidgetMixin",
         "emi.TagEmiIngredientMixin",
         "emi.TagTooltipComponentMixin",
+        "emi.accessor.EmiRecipesManagerAccessor",
         "emi.accessor.EmiTagRecipeAccessor",
         "emi.accessor.IngredientTooltipComponentAccessor",
         "emi.accessor.TagEmiIngredientAccessor",

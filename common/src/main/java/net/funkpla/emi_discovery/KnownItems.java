@@ -1,5 +1,7 @@
 package net.funkpla.emi_discovery;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -11,6 +13,7 @@ import dev.emi.emi.api.EmiApi;
 import dev.emi.emi.api.recipe.EmiCraftingRecipe;
 import dev.emi.emi.api.recipe.EmiRecipe;
 import dev.emi.emi.api.recipe.EmiRecipeCategory;
+import dev.emi.emi.api.recipe.EmiRecipeManager;
 import dev.emi.emi.api.stack.Comparison;
 import dev.emi.emi.api.stack.EmiIngredient;
 import dev.emi.emi.api.stack.EmiStack;
@@ -24,6 +27,7 @@ import net.funkpla.emi_discovery.advancement.AdvancementLocks;
 import net.funkpla.emi_discovery.compat.RemiCompat;
 import net.funkpla.emi_discovery.mixin.BucketItemAccessor;
 import net.funkpla.emi_discovery.mixin.MinecraftServerStorageSourceAccessor;
+import net.funkpla.emi_discovery.mixin.emi.accessor.EmiRecipesManagerAccessor;
 import net.funkpla.emi_discovery.mixin.emi.accessor.EmiTagRecipeAccessor;
 import net.funkpla.emi_discovery.platform.Services;
 import net.minecraft.client.Minecraft;
@@ -52,16 +56,19 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 public class KnownItems {
-    private static final Set<Item> knownItems = new HashSet<>();
-    private static final Map<Item, List<EmiStack>> knownVariants = new HashMap<>();
-    private static final Set<Fluid> knownFluids = new HashSet<>();
-    private static final Set<MobEffect> knownEffects = new HashSet<>();
+    // Concurrent: Reliable EMI's search thread reads these while the client thread adds to them.
+    private static final Set<Item> knownItems = ConcurrentHashMap.newKeySet();
+    private static final Map<Item, List<EmiStack>> knownVariants = new ConcurrentHashMap<>();
+    private static final Set<Fluid> knownFluids = ConcurrentHashMap.newKeySet();
+    private static final Set<MobEffect> knownEffects = ConcurrentHashMap.newKeySet();
     private static final File PRE_DISCOVERED =
             new File("config", "emi_discovery_pre_discovered.json");
     private static final Path DATA_PATH =
@@ -75,11 +82,13 @@ public class KnownItems {
         t.setDaemon(true);
         return t;
     });
-    private static final int STACK_DISPLAY_CACHE_LIMIT = 100000;
-    private static volatile Map<EmiStack, Boolean> stackDisplayCache = newStackDisplayCache();
+    private static volatile Cache<EmiStack, Boolean> stackDisplayCache = newStackDisplayCache();
 
-    private static Map<EmiStack, Boolean> newStackDisplayCache() {
-        return Collections.synchronizedMap(new IdentityHashMap<>());
+    /**
+     * Weak keys compare by identity, so lookups skip EMI's comparison, and unused stacks drop out on their own.
+     */
+    private static Cache<EmiStack, Boolean> newStackDisplayCache() {
+        return CacheBuilder.newBuilder().weakKeys().build();
     }
 
     private static volatile boolean comparisonsReady = false;
@@ -93,6 +102,96 @@ public class KnownItems {
     public static void invalidateCache() {
         stackDisplayCache = newStackDisplayCache();
         UPDATE_COUNT.getAndIncrement();
+        scheduleRefresh();
+    }
+
+    /**
+     * Forget only the cached answers a discovery can change: those of the new keys, and with craftables in the index,
+     * those of everything made by recipes that use them as an input, catalyst or workstation.
+     *
+     * @param newKeys the newly known items and fluids, as {@link #knownKeyOf} returns them
+     */
+    private static void invalidateFor(Set<Object> newKeys) {
+        EmiRecipeManager manager = EmiApi.getRecipeManager();
+        if (!comparisonsReady || manager == null) {
+            invalidateCache();
+            return;
+        }
+        Set<Object> affected = new HashSet<>(newKeys);
+        if (shouldDisplayCraftableInIndex()) {
+            try {
+                // affected is still a HashSet copy of newKeys here, which (unlike Set.of) accepts contains(null).
+                affected.addAll(outputsOfRecipesUsing(manager, affected));
+            } catch (Throwable e) {
+                Constants.LOG.warn("EMI Discovery: Couldn't work out what a discovery changes, so everything is rechecked", e);
+                invalidateCache();
+                return;
+            }
+        }
+        // Counted first, so an answer another thread worked out before the discovery isn't cached after this.
+        UPDATE_COUNT.getAndIncrement();
+        stackDisplayCache.asMap().keySet().removeIf(stack ->
+                affected.contains(knownKeyOf(stack)) || (REMI_LOADED && RemiCompat.getGroupContents(stack) != null));
+        scheduleRefresh();
+    }
+
+    /**
+     * What recipes make that use one of these keys as an input, catalyst or workstation. Read from EMI's own indexes,
+     * since asking TMRV recipes for their inputs or outputs rebuilds them every time.
+     */
+    private static Set<Object> outputsOfRecipesUsing(EmiRecipeManager manager, Set<Object> keys) {
+        if (!(manager instanceof EmiRecipesManagerAccessor indexes)) {
+            throw new IllegalStateException("EMI's recipe manager has no indexes: " + manager);
+        }
+        Set<EmiRecipe> recipes = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Map.Entry<EmiStack, List<EmiRecipe>> entry : indexes.emi_discovery$getByInput().entrySet()) {
+            if (keys.contains(knownKeyOf(entry.getKey()))) recipes.addAll(entry.getValue());
+        }
+        for (EmiRecipeCategory category : manager.getCategories()) {
+            if (anyStackAmong(manager.getWorkstations(category), keys)) recipes.addAll(manager.getRecipes(category));
+        }
+        Set<Object> outputs = new HashSet<>();
+        if (recipes.isEmpty()) return outputs;
+        for (Map.Entry<EmiStack, List<EmiRecipe>> entry : indexes.emi_discovery$getByOutput().entrySet()) {
+            for (EmiRecipe recipe : entry.getValue()) {
+                if (recipes.contains(recipe)) {
+                    outputs.add(knownKeyOf(entry.getKey()));
+                    break;
+                }
+            }
+        }
+        return outputs;
+    }
+
+    /**
+     * The item, fluid or effect a stack's known state depends on, as in {@link #isKnown(EmiStack)}. Falls back to its id.
+     */
+    static Object knownKeyOf(EmiStack stack) {
+        Object key = stack.getKey();
+        if (key instanceof Item || key instanceof Fluid || key instanceof MobEffect) return key;
+        if (key instanceof ItemStack itemStack) return itemStack.getItem();
+        if (key instanceof Holder<?> holder && holder.value() instanceof MobEffect effect) return effect;
+        ItemStack itemStack = stack.getItemStack();
+        if (itemStack != null && !itemStack.isEmpty()) return itemStack.getItem();
+        ResourceLocation id = stack.getId();
+        if (id != null) {
+            if (BuiltInRegistries.FLUID.containsKey(id)) return BuiltInRegistries.FLUID.get(id);
+            if (BuiltInRegistries.MOB_EFFECT.containsKey(id)) return BuiltInRegistries.MOB_EFFECT.get(id);
+        }
+        return id;
+    }
+
+    private static boolean anyStackAmong(List<EmiIngredient> ingredients, Set<Object> keys) {
+        if (ingredients == null) return false;
+        for (EmiIngredient ingredient : ingredients) {
+            for (EmiStack stack : ingredient.getEmiStacks()) {
+                if (keys.contains(knownKeyOf(stack))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void scheduleRefresh() {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null) return;
         if (mc.isSameThread()) {
@@ -128,14 +227,16 @@ public class KnownItems {
     public static void addKnown(ItemStack stack) {
         if (stack != null && !stack.isEmpty()) {
             Item item = stack.getItem();
-            boolean itemAdded = addKnownStack(DiscoveryStacks.normalize(stack));
-            boolean fluidAdded = false;
+            Set<Object> added = new HashSet<>();
+            if (addKnownStack(DiscoveryStacks.normalize(stack))) {
+                added.add(item);
+            }
 
             if (item instanceof BucketItem bucketItem) {
                 try {
                     Fluid fluid = ((BucketItemAccessor) bucketItem).emi_discovery$getContent();
                     if (fluid != null && fluid != Fluids.EMPTY && knownFluids.add(fluid)) {
-                        fluidAdded = true;
+                        added.add(fluid);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -143,13 +244,13 @@ public class KnownItems {
             for (Fluid fluid : BuiltInRegistries.FLUID) {
                 if (fluid != null && fluid != Fluids.EMPTY && fluid.getBucket() == item) {
                     if (knownFluids.add(fluid)) {
-                        fluidAdded = true;
+                        added.add(fluid);
                     }
                 }
             }
 
-            if (itemAdded || fluidAdded) {
-                invalidateCache();
+            if (!added.isEmpty()) {
+                invalidateFor(added);
                 saveToDisk();
             }
         }
@@ -166,7 +267,7 @@ public class KnownItems {
             return knownItems.add(item);
         }
         EmiStack emiStack = EmiStack.of(stack);
-        List<EmiStack> variants = knownVariants.computeIfAbsent(item, i -> new ArrayList<>());
+        List<EmiStack> variants = knownVariants.computeIfAbsent(item, i -> new CopyOnWriteArrayList<>());
         for (EmiStack variant : variants) {
             if (isSameVariant(emiStack, variant)) return false;
         }
@@ -222,7 +323,7 @@ public class KnownItems {
                 changed = true;
                 continue;
             }
-            List<EmiStack> merged = new ArrayList<>();
+            List<EmiStack> merged = new CopyOnWriteArrayList<>();
             for (EmiStack variant : entry.getValue()) {
                 if (merged.stream().noneMatch(variant::isEqual)) {
                     merged.add(variant);
@@ -241,7 +342,7 @@ public class KnownItems {
 
     public static void addKnown(Fluid fluid) {
         if (fluid != null && fluid != Fluids.EMPTY && knownFluids.add(fluid)) {
-            invalidateCache();
+            invalidateFor(Set.of(fluid));
             saveToDisk();
         }
     }
@@ -259,31 +360,45 @@ public class KnownItems {
         }
     }
 
-    private static <T> boolean addKnownElements(Set<T> targetSet, Collection<T> elements, java.util.function.Predicate<T> filter) {
-        if (elements == null || elements.isEmpty()) return false;
-        boolean anyAdded = false;
+    private static <T> List<T> addKnownElements(Set<T> targetSet, Collection<T> elements, java.util.function.Predicate<T> filter) {
+        if (elements == null || elements.isEmpty()) return List.of();
+        List<T> added = new ArrayList<>();
         for (T elem : elements) {
             if (elem != null && filter.test(elem) && targetSet.add(elem)) {
-                anyAdded = true;
+                added.add(elem);
             }
         }
-        if (anyAdded) {
-            invalidateCache();
-            saveToDisk();
-        }
-        return anyAdded;
+        return added;
     }
 
     public static boolean addKnownItems(Collection<Item> items) {
-        return addKnownElements(knownItems, items, item -> true);
+        List<Item> added = addKnownElements(knownItems, items, item -> true);
+        if (added.isEmpty()) return false;
+        Set<Object> keys = new HashSet<>(added);
+        // A known bucket makes its fluid known too.
+        for (Fluid fluid : BuiltInRegistries.FLUID) {
+            if (fluid != null && fluid != Fluids.EMPTY && keys.contains(fluid.getBucket())) {
+                keys.add(fluid);
+            }
+        }
+        invalidateFor(keys);
+        saveToDisk();
+        return true;
     }
 
     public static boolean addKnownFluids(Collection<Fluid> fluids) {
-        return addKnownElements(knownFluids, fluids, fluid -> fluid != Fluids.EMPTY);
+        List<Fluid> added = addKnownElements(knownFluids, fluids, fluid -> fluid != Fluids.EMPTY);
+        if (added.isEmpty()) return false;
+        invalidateFor(new HashSet<>(added));
+        saveToDisk();
+        return true;
     }
 
     public static boolean addKnownEffects(Collection<MobEffect> effects) {
-        return addKnownElements(knownEffects, effects, effect -> true);
+        if (addKnownElements(knownEffects, effects, effect -> true).isEmpty()) return false;
+        invalidateCache();
+        saveToDisk();
+        return true;
     }
 
     private static <T> boolean removeKnownElements(Set<T> targetSet, Collection<T> elements) {
@@ -553,7 +668,7 @@ public class KnownItems {
      * Returns true if the provided emiStack is known or craftable.
      */
     public static boolean isKnownOrCraftable(EmiStack emiStack) {
-        return isCraftable(emiStack) || isKnown(emiStack);
+        return isKnown(emiStack) || isCraftable(emiStack);
     }
 
     public static EmiDiscoveryConfig getConfig() {
@@ -875,9 +990,10 @@ public class KnownItems {
      */
     public static boolean shouldStackDisplay(EmiStack emiStack) {
         if (emiStack == null) return false;
-        Map<EmiStack, Boolean> cache = stackDisplayCache;
-        Boolean cached = cache.get(emiStack);
+        Cache<EmiStack, Boolean> cache = stackDisplayCache;
+        Boolean cached = cache.getIfPresent(emiStack);
         if (cached != null) return cached;
+        int updateCount = UPDATE_COUNT.get();
         boolean display;
         try {
             display = shouldStackDisplayUncached(emiStack);
@@ -885,7 +1001,8 @@ public class KnownItems {
             Constants.LOG.error("Unexpected error checking stack for display", e);
             return false;
         }
-        if (cache.size() < STACK_DISPLAY_CACHE_LIMIT) {
+        // An answer worked out across a discovery (on another thread) may be stale, so don't keep it.
+        if (UPDATE_COUNT.get() == updateCount) {
             cache.put(emiStack, display);
         }
         return display;
